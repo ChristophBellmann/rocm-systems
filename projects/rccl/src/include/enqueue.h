@@ -20,6 +20,10 @@
 void* rcclGetKernelIndex(int unroll, bool useCollTrace, struct ncclTaskColl* task = NULL);
 
 ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* maxStackSize);
+// Applies cudaLimitStackSize on the current device using maxLocalSizeBytes
+// returned by ncclInitKernelsForDevice. Shared between the eager init path
+// in ncclCommInitRankFunc and the lazy init path in ncclLaunchKernel.
+ncclResult_t applyKernelStackLimits(struct ncclComm* comm, const char* archName, size_t maxLocalSizeBytes);
 ncclResult_t ncclEnqueueCheck(struct ncclInfo* info);
 ncclResult_t ncclLaunchPrepare(struct ncclComm* comm);
 ncclResult_t ncclLaunchKernelBefore_NoUncapturedCuda(struct ncclComm* comm, struct ncclKernelPlan* plan);

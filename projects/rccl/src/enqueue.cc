@@ -33,6 +33,8 @@
 #include <cinttypes> // PRIx64
 #include <cassert>
 #include <atomic> // std::atomic — lazy kernel init gate
+#include <sched.h> // sched_yield — lazy kernel init wait path
+#include "alloc.h" // MAX_ALLOC_TRACK_NGPU — sizing for per-device gate
 #include "latency_profiler/CollTraceFunc.h"
 
 #ifdef ENABLE_ROCSHMEM
@@ -96,9 +98,21 @@ NCCL_PARAM(L1SharedMemoryCarveout, "L1_SHARED_MEMORY_CARVEOUT", 0);
 RCCL_PARAM_DECLARE(LazyKernelInit);
 
 // Per-process per-device gate for lazy kernel init.
-// 0 = uninitialized, 1 = initializing, 2 = done.
-// Sized for typical max GPUs per host; bumped above 8 for safety.
-static std::atomic<int> g_rcclLazyKernelInitState[16] = {};
+// LAZY_FAILED is required so that if ncclInitKernelsForDevice fails on the
+// owner thread we propagate the error to all waiters instead of leaving the
+// gate stuck at LAZY_INITIALIZING and hanging every subsequent launch on
+// the same device.
+enum LazyInitState : int {
+  LAZY_UNINIT       = 0,
+  LAZY_INITIALIZING = 1,
+  LAZY_DONE         = 2,
+  LAZY_FAILED       = 3,
+};
+
+// Sized to MAX_ALLOC_TRACK_NGPU (currently 128) to cover the maximum
+// number of devices RCCL tracks elsewhere; the previous hardcoded 16
+// would silently skip lazy init for cudaDev >= 16.
+static std::atomic<int> g_rcclLazyKernelInitState[MAX_ALLOC_TRACK_NGPU] = {};
 
 // Returns maximum kernel stack size of all CUDA kernels
 ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* maxStackSize) {
@@ -1891,25 +1905,55 @@ NCCL_PARAM(MemSyncDomain, "MEM_SYNC_DOMAIN", cudaLaunchMemSyncDomainRemote);
 
 ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   ncclResult_t ret = ncclSuccess;
-  // Lazy kernel init: if RCCL_LAZY_KERNEL_INIT=1, ncclInitKernelsForDevice was
-  // skipped during ncclCommInitRankFunc. Run it once-per-(process,device) here,
-  // before the first cuLaunchKernel that depends on those attributes.
-  if (rcclParamLazyKernelInit() && comm->cudaDev >= 0 &&
-      comm->cudaDev < (int)(sizeof(g_rcclLazyKernelInitState)/sizeof(g_rcclLazyKernelInitState[0]))) {
+  // Lazy kernel init: if RCCL_LAZY_KERNEL_INIT=1 (or the NCCL_ alias),
+  // ncclInitKernelsForDevice was skipped during ncclCommInitRankFunc.
+  // Run it once-per-(process,device) here, before the first cuLaunchKernel
+  // that depends on those attributes.
+  if (rcclParamLazyKernelInit()) {
+    if (comm->cudaDev < 0 || comm->cudaDev >= MAX_ALLOC_TRACK_NGPU) {
+      WARN("LazyKernelInit: cudaDev %d out of range [0,%d); cannot lazily init kernels",
+           comm->cudaDev, MAX_ALLOC_TRACK_NGPU);
+      return ncclInvalidUsage;
+    }
     auto& gate = g_rcclLazyKernelInitState[comm->cudaDev];
     int s = gate.load(std::memory_order_acquire);
-    if (__builtin_expect(s != 2, 0)) {
-      int expected = 0;
-      if (gate.compare_exchange_strong(expected, 1)) {
+    if (__builtin_expect(s != LAZY_DONE, 0)) {
+      if (s == LAZY_FAILED) return ncclSystemError;
+      int expected = LAZY_UNINIT;
+      if (gate.compare_exchange_strong(expected, LAZY_INITIALIZING,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+        // Owner: run init + apply stack limits, then publish DONE / FAILED.
         uint64_t t0 = clockNano();
-        NCCLCHECK(ncclInitKernelsForDevice(comm->cudaArch, comm->maxSharedMem, NULL));
-        gate.store(2, std::memory_order_release);
+        size_t maxLocalSizeBytes = 0;
+        ncclResult_t r = ncclInitKernelsForDevice(comm->cudaArch, comm->maxSharedMem, &maxLocalSizeBytes);
+        if (r != ncclSuccess) {
+          gate.store(LAZY_FAILED, std::memory_order_release);
+          WARN("LazyKernelInit: ncclInitKernelsForDevice failed on dev %d: %d",
+               comm->cudaDev, (int)r);
+          return r;
+        }
+        r = applyKernelStackLimits(comm, comm->archName, maxLocalSizeBytes);
+        if (r != ncclSuccess) {
+          gate.store(LAZY_FAILED, std::memory_order_release);
+          WARN("LazyKernelInit: applyKernelStackLimits failed on dev %d: %d",
+               comm->cudaDev, (int)r);
+          return r;
+        }
+        gate.store(LAZY_DONE, std::memory_order_release);
         INFO(NCCL_INIT | NCCL_BOOTSTRAP | NCCL_PROFILE,
              "LazyKernelInit fired rank %d dev %d kernels_us %llu",
              comm->rank, comm->cudaDev,
              (unsigned long long)((clockNano() - t0) / 1000));
       } else {
-        while (gate.load(std::memory_order_acquire) != 2) { /* spin */ }
+        // Waiter: spin briefly (5us) then sched_yield, mirroring the canonical
+        // wait pattern in comm.h. Propagate LAZY_FAILED to avoid hanging.
+        uint64_t t0 = clockNano();
+        int w;
+        while ((w = gate.load(std::memory_order_acquire)) != LAZY_DONE) {
+          if (w == LAZY_FAILED) return ncclSystemError;
+          if (clockNano() - t0 >= 5*1000) sched_yield();
+        }
       }
     }
   }
