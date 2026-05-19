@@ -654,6 +654,13 @@ ROCP_SDK_ENFORCE_ABI(::HipDispatchTable, hipMemPrefetchBatchAsync_fn, 517);
 ROCP_SDK_ENFORCE_ABI(::HipDispatchTable, hipOccupancyMaxPotentialClusterSize_fn, 518);
 ROCP_SDK_ENFORCE_ABI(::HipDispatchTable, hipOccupancyMaxActiveClusters_fn, 519);
 #endif
+
+#if HIP_RUNTIME_API_TABLE_STEP_VERSION >= 28
+ROCP_SDK_ENFORCE_ABI(::HipDispatchTable, hipMemDiscardBatchAsync_fn, 520);
+ROCP_SDK_ENFORCE_ABI(::HipDispatchTable, hipDrvMemDiscardBatchAsync_fn, 521);
+ROCP_SDK_ENFORCE_ABI(::HipDispatchTable, hipMemDiscardAndPrefetchBatchAsync_fn, 522);
+ROCP_SDK_ENFORCE_ABI(::HipDispatchTable, hipDrvMemDiscardAndPrefetchBatchAsync_fn, 523);
+#endif
 #if HIP_RUNTIME_API_TABLE_STEP_VERSION == 0
 ROCP_SDK_ENFORCE_ABI_VERSIONING(::HipDispatchTable, 442)
 #elif HIP_RUNTIME_API_TABLE_STEP_VERSION == 1
@@ -710,6 +717,8 @@ ROCP_SDK_ENFORCE_ABI_VERSIONING(::HipDispatchTable, 517)
 ROCP_SDK_ENFORCE_ABI_VERSIONING(::HipDispatchTable, 518)
 #elif HIP_RUNTIME_API_TABLE_STEP_VERSION == 27
 ROCP_SDK_ENFORCE_ABI_VERSIONING(::HipDispatchTable, 520)
+#elif HIP_RUNTIME_API_TABLE_STEP_VERSION == 28
+ROCP_SDK_ENFORCE_ABI_VERSIONING(::HipDispatchTable, 524)
 #else
 INTERNAL_CI_ROCP_SDK_ENFORCE_ABI_VERSIONING(::HipDispatchTable, 0)
 #endif
