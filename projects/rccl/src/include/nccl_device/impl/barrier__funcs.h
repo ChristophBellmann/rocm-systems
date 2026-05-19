@@ -7,7 +7,11 @@
 #ifndef _NCCL_DEVICE_BARRIER__FUNCS_H_
 #define _NCCL_DEVICE_BARRIER__FUNCS_H_
 #include "barrier__types.h"
+#if defined(NCCL_HIP_PLATFORM)
+#include "mem_barrier__funcs.h"
+#else
 #include "lsa_barrier__funcs.h"
+#endif
 #include "gin_barrier__funcs.h"
 #include "../utility.h"
 
@@ -39,7 +43,7 @@ NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(
 }
 #endif
 
-#if __CUDACC__
+#if NCCL_DEVICE_COMPILE
 template<typename Coop>
 NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(
     Coop coop, ncclTeamTagLsa, ncclDevComm const& comm, uint32_t index, bool multimem
@@ -65,7 +69,7 @@ NCCL_DEVICE_INLINE ncclBarrierSession<Coop>::ncclBarrierSession(
 }
 #endif
 
-#if __CUDACC__
+#if NCCL_DEVICE_COMPILE
 template<typename Coop>
 NCCL_DEVICE_INLINE ncclLsaBarrierSession<Coop>& ncclBarrierSession<Coop>::lsaBarrier() {
   return this->innerLsaBar.thing;
@@ -81,12 +85,21 @@ NCCL_DEVICE_INLINE ncclGinBarrierSession<Coop>& ncclBarrierSession<Coop>::ginBar
 
 #if __CUDACC__
 template<typename Coop>
+#if __HIP_PLATFORM_AMD__
+NCCL_DEVICE_INLINE void ncclBarrierSession<Coop>::sync(Coop, std::memory_order ord, ncclGinFenceLevel fence) {
+#else
 NCCL_DEVICE_INLINE void ncclBarrierSession<Coop>::sync(Coop, cuda::memory_order ord, ncclGinFenceLevel fence) {
+#endif
   if (this->innerLsaBar.present) {
     this->innerLsaBar.thing.sync(this->coop, this->outerGinBar.present ? nccl::utility::releaseOrderOf(ord) : ord);
   }
   if (this->outerGinBar.present) {
-    this->outerGinBar.thing.sync(this->coop, this->innerLsaBar.present ? nccl::utility::acquireOrderOf(ord) : ord, fence);
+#if __HIP_PLATFORM_AMD__
+    auto ginOrd = nccl::utility::toCudaOrder(this->innerLsaBar.present ? nccl::utility::acquireOrderOf(ord) : ord);
+#else
+    auto ginOrd = this->innerLsaBar.present ? nccl::utility::acquireOrderOf(ord) : ord;
+#endif
+    this->outerGinBar.thing.sync(this->coop, ginOrd, fence);
   }
 }
 #endif

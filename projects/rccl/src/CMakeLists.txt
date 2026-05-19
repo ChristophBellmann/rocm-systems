@@ -181,6 +181,7 @@ set(SRC_FILES
   include/nccl_device/gin/proxy/gin_proxy_device_host_common.h
   include/nccl_device/ll_a2a.h
   include/nccl_device/lsa_barrier.h
+  include/nccl_device/mem_barrier.h
   include/nccl_device/ptr.h
   include/nccl_device/rccl_ptr.h
   include/nccl_device/utility.h
@@ -198,6 +199,8 @@ set(SRC_FILES
   include/nccl_device/impl/ll_a2a__types.h
   include/nccl_device/impl/lsa_barrier__funcs.h
   include/nccl_device/impl/lsa_barrier__types.h
+  include/nccl_device/impl/mem_barrier__funcs.h
+  include/nccl_device/impl/mem_barrier__types.h
   include/nccl_device/impl/ptr__funcs.h
   include/nccl_device/impl/ptr__types.h
   include/npkit/npkit.h
