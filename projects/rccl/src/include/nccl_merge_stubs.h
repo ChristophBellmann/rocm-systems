@@ -15,6 +15,7 @@
 #define NCCL_DESTROY NCCL_INIT
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 typedef void* ncclOsLibraryHandle;
 static inline void* ncclOsDlsym(ncclOsLibraryHandle handle, const char* symbol) {
@@ -66,6 +67,14 @@ static inline void* ncclOsDlsym(ncclOsLibraryHandle handle, const char* symbol) 
 #define COMPILER_BSWAP64(x) __builtin_bswap64(x)
 #define COMPILER_ASSUME_ALIGNED(ptr, alignment) __builtin_assume_aligned((ptr), (alignment))
 #define COMPILER_ATTRIBUTE_UNUSED __attribute__((unused))
+
+// RCCL stub for ncclOsGetPageSize (defined in NCCL's os.h, not yet ported to RCCL)
+#ifndef _NCCL_OS_GET_PAGE_SIZE_STUB_
+#define _NCCL_OS_GET_PAGE_SIZE_STUB_
+static inline size_t ncclOsGetPageSize() {
+  return (size_t)sysconf(_SC_PAGESIZE);
+}
+#endif
 
 // RCCL stubs for ncclDevrWindow query functions — multi-segment and sysmem
 // window features are not implemented in RCCL; always return false.

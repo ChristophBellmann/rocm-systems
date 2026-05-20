@@ -10,6 +10,7 @@
 #include "transport.h"
 #include "group.h"
 #include "nccl_device.h"
+#include "rma/rma_proxy.h"
 
 NCCL_PARAM(WinStride, "WIN_STRIDE", -1);
 
@@ -111,11 +112,75 @@ fail_lsaRankList:
   return ret;
 }
 
+// Proxy-only init: sets up lsaRankList, shadow pool, and rmaProxyEnabled without
+// touching cuMem VMM APIs. Called instead of ncclDevrInitOnce when symmetricSupport=false.
+static ncclResult_t ncclDevrInitOnceProxy(struct ncclComm* comm) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclDevrState* devr = &comm->devrState;
+  if (devr->lsaRankList != nullptr) return ncclSuccess;
+
+  bool lsaIsLocal = true;
+  for (int i = 0; i < comm->localRanks; i++) {
+    lsaIsLocal &= comm->localRankToRank[i] == comm->localRankToRank[0] + i;
+  }
+  devr->lsaSelf = lsaIsLocal ? comm->localRank : 0;
+  devr->lsaSize = lsaIsLocal ? comm->localRanks : 1;
+  devr->lsaRankList = (int*)malloc(devr->lsaSize * sizeof(int));
+  if (devr->lsaRankList == nullptr) { ret = ncclSystemError; goto fail; }
+  for (int i = 0; i < devr->lsaSize; i++) {
+    devr->lsaRankList[i] = comm->rank + (i - devr->lsaSelf);
+  }
+  ncclSpaceConstruct(&devr->bigSpace);
+  ncclShadowPoolConstruct(&devr->shadows);
+  devr->ginEnabled = false;
+  devr->rmaProxyEnabled = comm->globalRmaProxySupport;
+  return ncclSuccess;
+
+fail:
+  return ret;
+}
+
+// Proxy-only finalize: cleans up resources allocated by ncclDevrInitOnceProxy.
+// bigSize is 0 (no cuMem VA space was reserved), so cuMemAddressFree is not called.
+static ncclResult_t ncclDevrFinalizeProxy(struct ncclComm* comm) {
+  struct ncclDevrState* devr = &comm->devrState;
+
+  while (!ncclIntruQueueEmpty(&devr->regTaskQueue)) {
+    struct ncclDevrRegTask* task = ncclIntruQueueDequeue(&devr->regTaskQueue);
+    free(task);
+  }
+  { // delete windowTable
+    cudaStream_t stream;
+    if (cudaSuccess == cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)) {
+      struct ncclDevCommWindowTable* tableDev = devr->windowTable;
+      while (tableDev != nullptr) {
+        struct ncclDevCommWindowTable* tableHost;
+        if (ncclSuccess != ncclShadowPoolToHost(&devr->shadows, tableDev, &tableHost)) break;
+        struct ncclDevCommWindowTable* next = tableHost->next;
+        ncclShadowPoolFree(&devr->shadows, tableDev, stream);
+        tableDev = next;
+      }
+      CUDACHECKIGNORE(cudaStreamSynchronize(stream));
+      CUDACHECKIGNORE(cudaStreamDestroy(stream));
+    }
+  }
+  ncclShadowPoolDestruct(&devr->shadows);
+  ncclSpaceDestruct(&devr->bigSpace);
+  free(devr->lsaRankList);
+  devr->lsaRankList = nullptr;
+  free(devr->winSorted);
+  return ncclSuccess;
+}
+
 static void symTeamDestroyAll(struct ncclComm* comm); // Further down
 
 ncclResult_t ncclDevrFinalize(struct ncclComm* comm) {
   struct ncclDevrState* devr = &comm->devrState;
-  if (devr->bigSize == 0) return ncclSuccess;
+  if (devr->bigSize == 0) {
+    // If the proxy-only path was used, lsaRankList is non-null but bigSize is 0.
+    if (devr->lsaRankList != nullptr) return ncclDevrFinalizeProxy(comm);
+    return ncclSuccess;
+  }
 
   while (!ncclIntruQueueEmpty(&devr->regTaskQueue)) {
     struct ncclDevrRegTask* task = ncclIntruQueueDequeue(&devr->regTaskQueue);
@@ -566,6 +631,155 @@ fail:
   return ret;
 }
 
+// Destroy a window created by proxyOnlyWindowRegister. Deregisters IB MRs,
+// removes from windowTable and winSorted, frees shadow-pool entry and win struct.
+static ncclResult_t proxyOnlyWindowDestroy(
+    struct ncclComm* comm, struct ncclWindow_vidmem* winDev, cudaStream_t stream
+  ) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclDevrState* devr = &comm->devrState;
+  struct ncclWindow_vidmem* winDevHost;
+  struct ncclDevrWindow* winHost;
+
+  NCCLCHECKGOTO(ncclShadowPoolToHost(&devr->shadows, winDev, &winDevHost), ret, fail);
+  winHost = (struct ncclDevrWindow*)winDevHost->winHost;
+
+  NCCLCHECKGOTO(ncclRmaProxyDeregister(comm, winHost->rmaHostWins), ret, remove_table);
+
+remove_table:
+  { struct ncclDevCommWindowTable* tableDev = devr->windowTable;
+    struct ncclDevCommWindowTable* tableHost;
+    if (ncclSuccess == ncclShadowPoolToHost(&devr->shadows, tableDev, &tableHost)) {
+      while (true) {
+        int i = 0;
+        while (i < 32 && tableHost->entries[i].window != winDev) i += 1;
+        if (i < 32) {
+          memset(&tableHost->entries[i], 0, sizeof(tableHost->entries[i]));
+          CUDACHECKIGNORE(cudaMemsetAsync(&tableDev->entries[i], 0, sizeof(tableDev->entries[i]), stream));
+          break;
+        }
+        if (tableHost->next == nullptr) break;
+        tableDev = tableHost->next;
+        if (ncclSuccess != ncclShadowPoolToHost(&devr->shadows, tableHost->next, &tableHost)) break;
+      }
+    }
+  }
+  NCCLCHECKGOTO(ncclShadowPoolFree(&devr->shadows, winDev, stream), ret, remove_winSorted);
+
+  NCCLCHECKGOTO(ncclCommDeregister(comm, winHost->localRegHandle), ret, remove_winSorted);
+
+remove_winSorted:
+  { int i = listFindSortedLub(&ncclDevrWindowSorted::userAddr, devr->winSorted, devr->winSortedCount,
+                               reinterpret_cast<uintptr_t>(winHost->userPtr));
+    i -= 1;
+    listRemove(devr->winSorted, &devr->winSortedCount, i);
+  }
+  free(winHost);
+fail:
+  return ret;
+}
+
+// Register a user buffer via the IB RMA proxy without cuMem VMM.
+// Called when hostRmaSupport=true but symmetricSupport=false.
+static ncclResult_t proxyOnlyWindowRegister(
+    struct ncclComm* comm, void* userPtr, size_t userSize, int winFlags,
+    void* localRegHandle, ncclWindow_t* outWinDev
+  ) {
+  ncclResult_t ret = ncclSuccess;
+  struct ncclDevrState* devr = &comm->devrState;
+  cudaStream_t stream = nullptr;
+  struct ncclDevrWindow* win = nullptr;
+  struct ncclWindow_vidmem* winDev = nullptr;
+  struct ncclWindow_vidmem* winDevHost = nullptr;
+  uintptr_t userAddr = reinterpret_cast<uintptr_t>(userPtr);
+
+  NCCLCHECKGOTO(ncclRmaProxyConnectOnce(comm), ret, fail);
+
+  win = (struct ncclDevrWindow*)calloc(1, sizeof(*win));
+  if (win == nullptr) { ret = ncclSystemError; goto fail; }
+  win->memory = nullptr;
+  win->userPtr = userPtr;
+  win->size = userSize;
+  win->bigOffset = 0;
+  win->winFlags = winFlags;
+  win->localRegHandle = localRegHandle;
+
+  NCCLCHECKGOTO(ncclRmaProxyRegister(comm, userPtr, userSize, win->rmaHostWins, win->rmaDevWins), ret, fail_win);
+
+  CUDACHECKGOTO(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), ret, fail_win_rma);
+
+  NCCLCHECKGOTO(ncclShadowPoolAlloc(&devr->shadows, &winDev, &winDevHost, stream), ret, fail_win_rma_stream);
+
+  win->vidmem = winDev;
+  winDevHost->winHost = (void*)win;
+  winDevHost->lsaFlatBase = (char*)userPtr; // proxy path: self's pointer
+  winDevHost->lsaRank = devr->lsaSelf;
+  winDevHost->worldRank = comm->rank;
+  winDevHost->stride4G = 0;
+  winDevHost->mcOffset4K = 0;
+
+  CUDACHECKGOTO(cudaMemcpyAsync(winDev, winDevHost, sizeof(*winDevHost), cudaMemcpyHostToDevice, stream), ret, fail_win_rma_stream_shadow);
+
+  NCCLCHECKGOTO(symWindowTableInitOnce(comm, stream), ret, fail_win_rma_stream_shadow);
+  { struct ncclDevCommWindowTable* tableDev = devr->windowTable;
+    struct ncclDevCommWindowTable* tableHost;
+    NCCLCHECKGOTO(ncclShadowPoolToHost(&devr->shadows, tableDev, &tableHost), ret, fail_win_rma_stream_shadow);
+    while (true) {
+      int i = 0;
+      while (i < 32 && tableHost->entries[i].window != nullptr) i += 1;
+      if (i < 32) {
+        tableHost->entries[i].base = userAddr;
+        tableHost->entries[i].size = userAddr + userSize;
+        tableHost->entries[i].window = winDev;
+        CUDACHECKGOTO(cudaMemcpyAsync(&tableDev->entries[i], &tableHost->entries[i],
+                                      sizeof(tableHost->entries[i]), cudaMemcpyHostToDevice, stream), ret, fail_win_rma_stream_shadow);
+        break;
+      }
+      if (tableHost->next == nullptr) {
+        NCCLCHECKGOTO(ncclShadowPoolAlloc<ncclDevCommWindowTable>(&devr->shadows, &tableHost->next, nullptr, stream), ret, fail_win_rma_stream_shadow);
+        CUDACHECKGOTO(cudaMemcpyAsync(&tableDev->next, &tableHost->next,
+                                      sizeof(tableHost->next), cudaMemcpyHostToDevice, stream), ret, fail_win_rma_stream_shadow);
+      }
+      tableDev = tableHost->next;
+      NCCLCHECKGOTO(ncclShadowPoolToHost(&devr->shadows, tableHost->next, &tableHost), ret, fail_win_rma_stream_shadow);
+    }
+  }
+
+  { int i = listFindSortedLub(&ncclDevrWindowSorted::userAddr, devr->winSorted, devr->winSortedCount, userAddr);
+    struct ncclDevrWindowSorted winSort;
+    winSort.userAddr = userAddr;
+    winSort.size = userSize;
+    winSort.win = win;
+    listInsert(&devr->winSorted, &devr->winSortedCapacity, &devr->winSortedCount, i, winSort);
+  }
+
+  CUDACHECKGOTO(cudaStreamSynchronize(stream), ret, fail_sorted);
+
+  NCCLCHECKGOTO(bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0xbeef), ret, fail_sorted);
+
+  CUDACHECKIGNORE(cudaStreamDestroy(stream));
+  *outWinDev = winDev;
+  return ncclSuccess;
+
+fail_sorted:
+  { int i = listFindSortedLub(&ncclDevrWindowSorted::userAddr, devr->winSorted, devr->winSortedCount, userAddr);
+    i -= 1;
+    listRemove(devr->winSorted, &devr->winSortedCount, i);
+  }
+fail_win_rma_stream_shadow:
+  ncclShadowPoolFree(&devr->shadows, winDev, stream);
+  CUDACHECKIGNORE(cudaStreamSynchronize(stream));
+fail_win_rma_stream:
+  CUDACHECKIGNORE(cudaStreamDestroy(stream));
+fail_win_rma:
+  ncclRmaProxyDeregister(comm, win->rmaHostWins);
+fail_win:
+  free(win);
+fail:
+  *outWinDev = nullptr;
+  return ret;
+}
+
 ncclResult_t ncclDevrWindowRegisterInGroup(
     struct ncclComm* comm,
     void* userPtr, size_t userSize, int winFlags, ncclWindow_t* outWinDev
@@ -582,8 +796,9 @@ ncclResult_t ncclDevrWindowRegisterInGroup(
   NCCLCHECKGOTO(ncclCommRegister(comm, userPtr, userSize, &localRegHandle), ret, fail);
 
   if (!comm->symmetricSupport) {
-    // We just return the local registration handle directly in this case, as there's no reason to allocate the
-    // ncclWindow_vidmem structure on the device, etc.
+    if (comm->hostRmaSupport) {
+      return proxyOnlyWindowRegister(comm, userPtr, userSize, winFlags, localRegHandle, outWinDev);
+    }
     *outWinDev = reinterpret_cast<struct ncclWindow_vidmem*>(localRegHandle);
     return ncclSuccess;
   }
@@ -828,12 +1043,16 @@ ncclResult_t ncclCommWindowRegister_impl(
   CUDACHECK(cudaGetDevice(&saveDev));
   NCCLCHECK(ncclGroupStartInternal());
 
-  if (userPtr == nullptr || userSize == 0 || !(comm->symmetricSupport || ncclParamLocalRegister())) goto exit;
+  if (userPtr == nullptr || userSize == 0 || !(comm->symmetricSupport || comm->hostRmaSupport || ncclParamLocalRegister())) goto exit;
 
   NCCLCHECKGOTO(ncclCommEnsureReady(comm), ret, fail);
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
 
-  NCCLCHECKGOTO(ncclDevrInitOnce(comm), ret, fail);
+  if (comm->symmetricSupport) {
+    NCCLCHECKGOTO(ncclDevrInitOnce(comm), ret, fail);
+  } else {
+    NCCLCHECKGOTO(ncclDevrInitOnceProxy(comm), ret, fail);
+  }
 
   NCCLCHECKGOTO(ncclCalloc(&task, 1), ret, fail);
   task->userPtr = userPtr;
@@ -861,7 +1080,20 @@ ncclResult_t ncclCommWindowDeregister_impl(struct ncclComm* comm, struct ncclWin
   if (winDev == nullptr) goto exit;
 
   if (!comm->symmetricSupport) {
-    NCCLCHECKGOTO(ncclCommDeregister(comm, winDev), ret, fail);
+    if (comm->hostRmaSupport) {
+      cudaStream_t stream;
+      CUDACHECKGOTO(cudaGetDevice(&saveDev), ret, fail);
+      CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
+      CUDACHECKGOTO(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), ret, fail_dev2);
+      NCCLCHECKGOTO(proxyOnlyWindowDestroy(comm, winDev, stream), ret, fail_dev2_stream);
+fail_dev2_stream:
+      CUDACHECKIGNORE(cudaStreamSynchronize(stream));
+      CUDACHECKIGNORE(cudaStreamDestroy(stream));
+fail_dev2:
+      CUDACHECKIGNORE(cudaSetDevice(saveDev));
+    } else {
+      NCCLCHECKGOTO(ncclCommDeregister(comm, winDev), ret, fail);
+    }
     goto exit;
   }
   CUDACHECKGOTO(cudaGetDevice(&saveDev), ret, fail);

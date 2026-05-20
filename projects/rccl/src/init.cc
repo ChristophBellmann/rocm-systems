@@ -754,7 +754,6 @@ static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, in
   comm->forcePatEnable = (parent != nullptr) ? parent->forcePatEnable : false;
 
   NCCLCHECK(ncclNetInit(comm));
-  NCCLCHECK(ncclGinInit(comm));
   INFO(NCCL_INIT, "Using network %s", comm->ncclNet->name);
 
   if (parent && parent->shareResources) {
@@ -868,6 +867,7 @@ static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, in
     CUDACHECK(cudaEventCreateWithFlags(&sharedRes->scratchEvent, cudaEventDisableTiming));
     comm->sharedRes = sharedRes;
     sharedRes->refCount = 1;
+    NCCLCHECK(ncclGinInit(comm));
   } else {
     comm->sharedRes = parent->sharedRes;
     ncclAtomicRefCountIncrement(&parent->sharedRes->refCount);
@@ -1942,7 +1942,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   // Profiler plugin context has to be initialized before proxy thread
   NCCLCHECK(ncclProfilerPluginInit(comm));
 
-  NCCLCHECKGOTO(ncclTransportCheckP2pType(comm, &comm->isAllDirectP2p, &comm->directMode), ret, fail);
+  NCCLCHECKGOTO(ncclTransportCheckP2pType(comm, &comm->isAllDirectP2p, &comm->directMode, &comm->isAllCudaP2p), ret, fail);
   // Launch proxy service thread, after this, the proxy calls can be used.
   if (parent && parent->shareResources) {
     comm->proxyState = parent->sharedRes->proxyState;
@@ -2142,8 +2142,14 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 #ifdef  RCCL_RMA_CU_PATH_ENABLED
   isOneLsaTeams = ncclDevrIsOneLsaTeam(comm);
 #endif
+  // Fix 1: store fully-reduced globalGinSupport bool into the comm field
+  comm->globalGinSupport = globalGinSupport ? NCCL_GIN_CONNECTION_FULL : NCCL_GIN_CONNECTION_NONE;
   comm->symmetricSupport = comm->isAllCudaP2p && ncclParamWinEnable() && ncclCuMemEnable() && (comm->globalGinSupport != NCCL_GIN_CONNECTION_NONE || isOneLsaTeams);
-  comm->hostRmaSupport = comm->symmetricSupport && (isOneLsaTeams || comm->globalRmaProxySupport);
+  // Fix 2: proxy GIN path does not require cuMem/symmetric memory
+  comm->hostRmaSupport = ncclParamWinEnable() && (isOneLsaTeams || (comm->globalGinSupport != NCCL_GIN_CONNECTION_NONE && comm->globalRmaProxySupport));
+  INFO(NCCL_INIT, "hostRmaSupport %d: WinEnable %ld, LsaTeams %d, globalGinSupport %d, globalRmaProxySupport %d (plugin %d, crossNic %d, nicFused %d, gdrSupport %d)",
+    comm->hostRmaSupport, ncclParamWinEnable(), (int)isOneLsaTeams, comm->globalGinSupport, comm->globalRmaProxySupport,
+    (int)globalRmaPluginSupport, (int)globalCrossNicSupport, (int)globalNicFused, (int)globalCuMemGdrSupport);
   if (!comm->symmetricSupport) {
     INFO(NCCL_INIT, "Symmetric memory is not supported. cuMemEnable %d, "
       "globalGinSupport %d, globalNicFused %d cuMemGdrSupport %d", ncclCuMemEnable(), comm->globalGinSupport, globalNicFused, globalCuMemGdrSupport);

@@ -78,6 +78,7 @@ struct ginProxyCtx {
 
 static ncclGin_t* ginBackend;
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 static ncclResult_t getDmaBufFd(void *addr, size_t length, int *fd,
                                 bool forceNonDataDirect = false) {
   if (ncclParamDmaBufEnable() == 0) return ncclInvalidUsage;
@@ -102,6 +103,7 @@ static ncclResult_t getDmaBufFd(void *addr, size_t length, int *fd,
 
   return ncclInvalidUsage;
 }
+#endif // __HIPCC__
 
 static ncclResult_t proxyGinPollCompletions(void *collComm,
                                             struct ginProxyCtx *ctx,

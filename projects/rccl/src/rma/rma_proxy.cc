@@ -42,6 +42,7 @@ void ncclDumpRmaProxyState(int signal);
 
 // ---- Internal helpers ----
 
+#if !defined(__HIP_PLATFORM_AMD__) && ! defined(__HIPCC__)
 static ncclResult_t getDmaBufFd(void *addr, size_t length, int *fd,
                                 bool forceNonDataDirect = false) {
   if (ncclParamDmaBufEnable() == 0) return ncclInvalidUsage;
@@ -66,6 +67,7 @@ static ncclResult_t getDmaBufFd(void *addr, size_t length, int *fd,
 
   return ncclInvalidUsage;
 }
+#endif
 
 // Check if the GIN plugin supports DMA-BUF, if so we can try to get the DMA-BUF handle from CUDA,
 // if that fails we fallback to non-DMA-BUF
