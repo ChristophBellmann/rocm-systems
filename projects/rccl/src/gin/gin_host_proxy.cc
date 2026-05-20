@@ -162,7 +162,9 @@ static int proxyGinPollGfd(struct ginProxyCtx *ctx, ginProxyHostGpuCtx *hostGpuC
   ncclGinProxyGfd_t *q = hostGpuCtx->queues + targetRank * hostGpuCtx->queueSize;
   uint32_t idx = hostGpuCtx->sis[targetRank] & (hostGpuCtx->queueSize - 1);
   ncclGinProxyQword_t qword;
-  __atomic_load(&q[idx].qword[ncclGinProxyGfdHeader].raw, &qword.raw, __ATOMIC_RELAXED);
+  // Packed struct: hint alignment so __atomic_load_n inlines instead of emitting a libatomic call.
+  uint64_t *headerPtr = (uint64_t *)__builtin_assume_aligned(&q[idx].qword[ncclGinProxyGfdHeader].raw, alignof(uint64_t));
+  qword.raw = __atomic_load_n(headerPtr, __ATOMIC_RELAXED);
   if (qword.flag.v == 0) {
     return 0;
   }
@@ -171,8 +173,9 @@ static int proxyGinPollGfd(struct ginProxyCtx *ctx, ginProxyHostGpuCtx *hostGpuC
   gfd->qword[ncclGinProxyGfdHeader] = q[idx].qword[ncclGinProxyGfdHeader];
   // Wait for and copy the other qwords.
   for (int k = 1; k < ncclGinProxyGfdQwords; k++) {
+    uint64_t *qwordPtr = (uint64_t *)__builtin_assume_aligned(&q[idx].qword[k].raw, alignof(uint64_t));
     do {
-      __atomic_load(&q[idx].qword[k].raw, &qword.raw, __ATOMIC_RELAXED);
+      qword.raw = __atomic_load_n(qwordPtr, __ATOMIC_RELAXED);
     } while (qword.flag.v == 0);
     gfd->qword[k] = qword;
   }
@@ -180,7 +183,8 @@ static int proxyGinPollGfd(struct ginProxyCtx *ctx, ginProxyHostGpuCtx *hostGpuC
 
   // Reset the GFD in the queue. This lets the producer know that the GFD is consumed.
   for (int k = 0; k < ncclGinProxyGfdQwords; k++) {
-    __atomic_store_n(&q[idx].qword[k].raw, 0, __ATOMIC_RELAXED);
+    uint64_t *qwordPtr = (uint64_t *)__builtin_assume_aligned(&q[idx].qword[k].raw, alignof(uint64_t));
+    __atomic_store_n(qwordPtr, 0, __ATOMIC_RELAXED);
   }
 
   // set the counter_id into the state
