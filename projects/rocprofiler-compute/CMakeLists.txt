@@ -806,6 +806,16 @@ install(
     PATTERN "rooflines*" EXCLUDE
     PATTERN "__pycache__" EXCLUDE
 )
+# Opt-in pre-built roctx_recordfn pybind11 extension used by
+# --torch-trace. OFF by default: rocprof-compute does NOT pull
+# PyTorch as an install-time dependency -- the --torch-trace
+# subcommand only matters at runtime, when the user has already
+# activated their training-stack torch env, and the install-time
+# Python is almost never the runtime PyTorch env anyway. Packagers
+# baking a docker image against a fixed rocm-pytorch wheel can opt
+# in with -DTORCH_TRACE_PREBUILT=ON -DTORCH_TRACE_PYTHON=<python>;
+# see the subdirectory CMakeLists.txt for the full contract.
+add_subdirectory(src/utils/roctx_recordfn)
 # src/roofline
 install(
     DIRECTORY src/roofline

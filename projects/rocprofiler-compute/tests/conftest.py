@@ -200,6 +200,34 @@ def pytest_addoption(parser):
             "only the random ATen sample (default: 100)."
         ),
     )
+    parser.addoption(
+        "--require-cpp-tier",
+        action="store_true",
+        default=False,
+        help=(
+            "Fail test_random_operator_kernel_coverage when the workload's "
+            "ROCTX marker stream carries no C++ RecordFunction tier "
+            "signature (none of aten:0 / aten.nested:0 / autograd.engine:0 "
+            "/ autograd.bwd:0 sentinels). Without this flag the test "
+            "still PASSes on the Python TorchDispatchMode fallback so "
+            "long as basic marker + kernel coverage holds; with the "
+            "flag, a fallback to Python tier is treated as a regression "
+            "(use on hosts where the C++ tier should always be available)."
+        ),
+    )
+    parser.addoption(
+        "--require-cpp-tier-backward",
+        action="store_true",
+        default=False,
+        help=(
+            "Stronger variant of --require-cpp-tier: also require at "
+            "least one autograd.engine:0 or autograd.bwd:0 sentinel "
+            "(proves backward-pass propagation is wired up, not just "
+            "forward). The coverage workload includes autograd-bearing "
+            "ops, so on a healthy host the backward sentinels should "
+            "always be observed. Implies --require-cpp-tier."
+        ),
+    )
 
 
 @pytest.fixture
@@ -211,6 +239,40 @@ def require_torch_gpu():
 
     if not torch.cuda.is_available():
         pytest.skip("torch.cuda.is_available() is False")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _warm_roctx_recordfn_so():
+    """Pre-build the roctx_recordfn .so once per pytest session.
+
+    The first time rocprof-compute --torch-trace runs in a fresh
+    cache, the loader builds the .so via cmake (typically ~20-60s
+    on a stock host). Without this fixture that cold-build cost
+    lands inside whichever test invocation happens to be first --
+    typically test_torch_trace_coverage -- and inflates its wall
+    time confusingly (a ~190s coverage run becomes a ~230s run, and
+    the bulk of the extra time is invisible to anyone reading the
+    test log because it happens inside the rocprof-compute subprocess).
+
+    Best-effort by design: torch missing, cmake missing, or any
+    build failure leaves the fixture as a silent no-op and the
+    actual test surfaces any real symptom. We never fail the test
+    session here because plenty of tests in this suite do not
+    exercise --torch-trace at all and shouldn't be penalised for
+    being unable to pre-warm.
+    """
+    if importlib.util.find_spec("torch") is None:
+        return
+    try:
+        from utils import inject_roctx_loader
+
+        inject_roctx_loader.load()
+    except Exception:
+        # The loader itself is responsible for emitting any
+        # diagnostic; swallowing here is intentional. Real-symptom
+        # tests (e.g. test_torch_trace_coverage) will surface the
+        # underlying issue with full context.
+        pass
 
 
 @pytest.fixture(autouse=True)
